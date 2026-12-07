@@ -1147,14 +1147,23 @@ def _allocate_kv_cache(
                 kv_cache_raw_tensors[cache_owner.layer_name] = backing
         return kv_cache_raw_tensors
 
+    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+    model_type = getattr(hf_config, "model_type", None)
+    # MiniMax M3 VL DSpark HMA shares one backing across target and draft groups.
+    # K/V layers use two contiguous views, and each indexer uses one view.
+    if model_type == "minimax_m3_vl":
+        from vllm_ascend.models.minimax_m3.hma_cache import allocate, is_shared
+
+        if is_shared(kv_cache_config.kv_cache_groups):
+            return allocate(kv_cache_config, lambda size: _allocate_int8_cache_tensor(size, alignment, device))
+
     # Hybrid groups share one backing; descriptors carry per-layer offsets.
     hybrid_backing: torch.Tensor | None = None
     step_backings: dict[tuple[int, int], torch.Tensor] = {}
     # Match the paired planner's model scope. Generic DeepSeek/GLM SFA groups
     # also contain MLA and indexer specs, but retain independent allocations.
     # K3.1 PP ranks with only recurrent or draft layers still use paired backing.
-    hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
-    is_paired_sfa = getattr(hf_config, "model_type", None) == "kimi_k31"
+    is_paired_sfa = model_type == "kimi_k31"
     if use_hybrid_layout or is_paired_sfa:
         hybrid_backing = _allocate_int8_cache_tensor(kv_cache_config.kv_cache_tensors[0].size, alignment, device)
 

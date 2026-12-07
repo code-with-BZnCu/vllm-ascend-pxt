@@ -209,10 +209,13 @@ class MiniMaxM3SparseForConditionalGeneration(
 
     def __init__(self, *, vllm_config: VllmConfig, prefix: str = ""):
         super().__init__()
+        from vllm_ascend.models.minimax_m3.hma_cache import enabled
+
         config = vllm_config.model_config.hf_config
         self.config = config
         self.quant_config = vllm_config.quant_config
         self.model_config = vllm_config.model_config
+        self._use_dspark_hma = enabled(vllm_config)
         self.multimodal_config = vllm_config.model_config.multimodal_config
         self.use_data_parallel = (
             self.multimodal_config is not None and self.multimodal_config.mm_encoder_tp_mode == "data"
@@ -238,6 +241,16 @@ class MiniMaxM3SparseForConditionalGeneration(
         self.language_model = self.model.language_model
         self.make_empty_intermediate_tensors = self.language_model.make_empty_intermediate_tensors
         self._sync_moe_parameters()
+
+    def get_model_state_cls(self):
+        if self._use_dspark_hma:
+            from vllm_ascend.models.minimax_m3.hma_model_state import MiniMaxHMAModelState
+
+            return MiniMaxHMAModelState
+
+        from vllm_ascend.worker.v2.model_states.default import AscendModelState
+
+        return AscendModelState
 
     def _sync_moe_parameters(self) -> None:
         language_model = self.language_model

@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from contextlib import contextmanager
+from contextvars import ContextVar
+from dataclasses import dataclass, replace
 from functools import lru_cache
 from importlib import import_module
 from importlib.util import find_spec
@@ -415,6 +417,11 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> AscendMiniMaxM3IndexerMetadata:
+        if (cache := _BATCH_GROUP_METADATA.get()) is not None:
+            key = _group_metadata_key(self, common_attn_metadata)
+            if (cached := cache.get(key)) is not None:
+                return _reuse_group_metadata(cached, common_attn_metadata)
+
         num_tokens = common_attn_metadata.num_actual_tokens
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
@@ -503,7 +510,7 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
                 start_loc=decode_start_loc,
             )
 
-        return AscendMiniMaxM3IndexerMetadata(
+        metadata = AscendMiniMaxM3IndexerMetadata(
             seq_lens=seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
             slot_mapping=common_attn_metadata.slot_mapping,
@@ -518,6 +525,9 @@ class AscendMiniMaxM3IndexerMetadataBuilder(AttentionMetadataBuilder[AscendMiniM
             prefill=prefill_metadata,
             decode=decode_metadata,
         )
+        if cache is not None:
+            cache[key] = (metadata, num_decodes)
+        return metadata
 
 
 class AscendMiniMaxM3IndexerImpl(nn.Module):
@@ -1001,6 +1011,17 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
         common_attn_metadata: CommonAttentionMetadata,
         fast_build: bool = False,
     ) -> AscendMiniMaxM3SparseMetadata:
+        if (cache := _BATCH_GROUP_METADATA.get()) is not None:
+            geometry = (
+                self.decode_gbsa_kv_dtype,
+                self.reuse_decode_gbsa_metadata,
+                frozenset(self.decode_gbsa_configs),
+                frozenset(self.union_gbsa_metadata_buffers),
+            )
+            key = _group_metadata_key(self, common_attn_metadata, geometry)
+            if (cached := cache.get(key)) is not None:
+                return _reuse_group_metadata(cached, common_attn_metadata)
+
         num_tokens = common_attn_metadata.num_actual_tokens
         query_start_loc = common_attn_metadata.query_start_loc
         seq_lens = common_attn_metadata.seq_lens
@@ -1100,7 +1121,7 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             if self.decode_gbsa_configs:
                 self._prepare_decode_gbsa_metadata(decode_metadata, common_attn_metadata, num_prefills=num_prefills)
 
-        return AscendMiniMaxM3SparseMetadata(
+        metadata = AscendMiniMaxM3SparseMetadata(
             seq_lens=seq_lens,
             max_seq_len=common_attn_metadata.max_seq_len,
             slot_mapping=common_attn_metadata.slot_mapping,
@@ -1112,6 +1133,52 @@ class AscendMiniMaxM3SparseMetadataBuilder(AttentionMetadataBuilder[AscendMiniMa
             prefill=prefill_metadata,
             decode=decode_metadata,
         )
+        if cache is not None:
+            cache[key] = (metadata, num_decodes)
+        return metadata
+
+
+_BATCH_GROUP_METADATA: ContextVar[dict | None] = ContextVar("minimax_m3_batch_group_metadata", default=None)
+
+
+@contextmanager
+def reuse_minimax_m3_group_metadata():
+    """Share request metadata across compatible builders in one attention build."""
+    token = _BATCH_GROUP_METADATA.set({})
+    try:
+        yield
+    finally:
+        _BATCH_GROUP_METADATA.reset(token)
+
+
+def _group_metadata_key(
+    builder: AscendMiniMaxM3IndexerMetadataBuilder | AscendMiniMaxM3SparseMetadataBuilder,
+    common: CommonAttentionMetadata,
+    geometry: tuple = (),
+) -> tuple:
+    return (
+        type(builder),
+        builder.block_size,
+        builder.reorder_batch_threshold,
+        common.block_table_tensor.shape,
+        common.causal,
+        geometry,
+    )
+
+
+def _reuse_group_metadata(cached, common: CommonAttentionMetadata):
+    metadata, first_prefill = cached
+    table = common.block_table_tensor
+    prefill, decode = metadata.prefill, metadata.decode
+    if prefill is not None:
+        prefill = replace(prefill, block_table=table[first_prefill : first_prefill + metadata.num_prefills])
+    if decode is not None:
+        decode = replace(decode, block_table=table[: metadata.num_decodes])
+        if isinstance(decode, AscendMiniMaxM3SparseDecodeMetadata) and not decode.gbsa_metadata_prepared:
+            if decode.gbsa_metadata_cache is not None:
+                # The forward fallback rebuilds this dictionary for each group.
+                decode.gbsa_metadata_cache = {}
+    return replace(metadata, slot_mapping=common.slot_mapping, prefill=prefill, decode=decode)
 
 
 class AscendMiniMaxM3SparseImpl(AttentionImplBase[AscendMiniMaxM3SparseMetadata]):

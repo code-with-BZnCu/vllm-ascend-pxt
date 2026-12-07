@@ -125,17 +125,25 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
     ) -> list[KVCacheGroupSpec]:
         """Group layers, preferring the Ascend layout when one applies.
 
-        Precedence: Kimi-K3.1, GLM-Next, Qwen4-Exp MTP, then DSV4.1 /
-        mixed-page-size shared slots, then the Kimi-K3 DSpark mixed grouping,
-        then vLLM's generic grouping.
+        Precedence: MiniMax M3 VL DSpark, then Kimi-K3.1,
+        GLM-Next, Qwen4-Exp MTP, DSV4.1 / mixed-page-size shared slots,
+        Kimi-K3 DSpark mixed grouping, and finally vLLM's generic grouping.
         """
-        if vllm_version_is("0.34.0"):
-            groups = self._get_release_groups(vllm_config, kv_cache_spec)
-        else:
-            groups = self._get_native_groups(vllm_config, kv_cache_spec)
-            speculative = getattr(vllm_config, "speculative_config", None)
-            if speculative is not None and speculative.method == "dspark":
-                groups = _annotate_dspark_groups(groups, kv_cache_spec)
+        groups = None
+        hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+        if getattr(hf_config, "model_type", None) == "minimax_m3_vl":
+            # Importing the MiniMax package also initializes its model runtime.
+            from vllm_ascend.models.minimax_m3.hma_cache import groups_for
+
+            groups = groups_for(vllm_config, kv_cache_spec)
+        if groups is None:
+            if vllm_version_is("0.34.0"):
+                groups = self._get_release_groups(vllm_config, kv_cache_spec)
+            else:
+                groups = self._get_native_groups(vllm_config, kv_cache_spec)
+                speculative = getattr(vllm_config, "speculative_config", None)
+                if speculative is not None and speculative.method == "dspark":
+                    groups = _annotate_dspark_groups(groups, kv_cache_spec)
 
         if resolve_dcp_interleave:
             adjust_dcp_kv_cache_interleave_size(vllm_config, groups)
@@ -229,6 +237,13 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
             # TODO: Support a shared HiSparse Host pool across TP ranks with AscendStore.
             host_pool_plan = plan_shared_host_pool(vllm_config.kv_transfer_config)
         with host_pool_plan:
+            hf_config = getattr(getattr(vllm_config, "model_config", None), "hf_config", None)
+            if kv_cache_groups and getattr(hf_config, "model_type", None) == "minimax_m3_vl":
+                from vllm_ascend.models.minimax_m3.hma_cache import is_shared, materialize
+
+                if is_shared(kv_cache_groups):
+                    config = materialize(vllm_config, kv_cache_groups, num_blocks)
+                    return _attach_transfer_and_speculation_metadata(vllm_config, config)
             if vllm_version_is("0.34.0"):
                 if self._get_native_pool_bytes_per_block(vllm_config, kv_cache_groups) is None:
                     return _attach_transfer_and_speculation_metadata(
@@ -297,9 +312,15 @@ class AscendKVCacheConfigBuilder(DefaultKVCacheConfigBuilder):
         kv_cache_groups,
     ) -> int | None:
         """Return the pool cost used to build the native descriptors."""
+        model_type = vllm_config.model_config.hf_config.model_type
+        if model_type == "minimax_m3_vl":
+            from vllm_ascend.models.minimax_m3.hma_cache import is_shared, page_bytes
+
+            if is_shared(kv_cache_groups):
+                return page_bytes(kv_cache_groups)
         native_groups = kv_cache_groups
         kv_cache_groups = [legacy_group_view(group) for group in kv_cache_groups]
-        if vllm_config.model_config.hf_config.model_type == "kimi_k31":
+        if model_type == "kimi_k31":
             return paired_sfa_pool_bytes(kv_cache_groups)
         pools = _get_replicated_draft_pools(kv_cache_groups) if vllm_version_is("0.34.0") else None
         if pools is not None:

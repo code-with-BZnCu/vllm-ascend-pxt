@@ -897,6 +897,12 @@ class NPUWorker(GPUWorker):
             kv_cache_groups = get_kv_cache_groups(self.vllm_config, configs)
         if not kv_cache_groups:
             return available_memory
+        hf_config = getattr(self.vllm_config.model_config, "hf_config", None)
+        if getattr(hf_config, "model_type", None) == "minimax_m3_vl":
+            from vllm_ascend.models.minimax_m3.hma_cache import is_shared
+
+            if is_shared(kv_cache_groups):
+                return available_memory
         # Ascend's DSV4/V4.1 and GLM-Next planners already account for shared
         # physical storage across all groups. Their budgets must not take the
         # generic per-layer scale, including when the runner uses sparse SFA.
@@ -1364,6 +1370,16 @@ class NPUWorker(GPUWorker):
                 reuse_layout.independent_layers,
             )
         ensure_kv_transfer_initialized(self.vllm_config, kv_cache_config)
+        hf_config = getattr(self.vllm_config.model_config, "hf_config", None)
+        if (
+            speculative is not None
+            and speculative.method == "dspark"
+            and speculator is not None
+            and getattr(hf_config, "model_type", None) == "minimax_m3_vl"
+        ):
+            from vllm_ascend.models.minimax_m3.hma_cache import bind_draft_attention_backend
+
+            bind_draft_attention_backend(self.vllm_config, kv_cache_config, speculator.draft_attn_layer_names)
         # Restrict the discardable kv_cache pool to backing cache allocations.
         # Persistent metadata created during initialize_kv_cache must stay
         # outside this pool so sleep/wake does not drop its contents.

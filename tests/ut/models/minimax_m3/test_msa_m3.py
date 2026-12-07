@@ -7,7 +7,7 @@ from __future__ import annotations
 import inspect
 import sys
 from collections.abc import Iterator
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from types import ModuleType, SimpleNamespace
 from typing import cast
@@ -950,6 +950,33 @@ def test_sparse_metadata_builder_fia_padded_dummy_request(mock_gbsa_ops) -> None
     assert indexer_metadata.num_prefills == batch_size
     assert indexer_metadata.prefill is not None
     assert indexer_metadata.prefill.context_lens.shape[0] == batch_size
+
+
+@pytest.mark.parametrize("make_builder", [_make_indexer_builder, _make_sparse_builder])
+def test_hma_metadata_reuse_preserves_group_addresses_and_expires(make_builder, mock_gbsa_ops) -> None:
+    device = torch.device("cpu")
+    builder, other_builder = make_builder(device), make_builder(device)
+    first = _create_common_attn_metadata(BatchSpec([132, 0, 384], [4, 0, 33]), 128, device)
+    second = replace(first, block_table_tensor=first.block_table_tensor + 100, slot_mapping=first.slot_mapping + 100)
+
+    # One padded decode row before the prefill row.
+    with patch.object(msa_m3_module, "split_decodes_and_prefills", return_value=(2, 1, 4, 33)) as split:
+        with msa_m3_module.reuse_minimax_m3_group_metadata():
+            original = builder.build(0, first)
+            reused = other_builder.build(0, second)
+        assert split.call_count == 1
+        rebuilt = other_builder.build(0, second)
+        assert split.call_count == 2
+
+    assert original.num_decodes == reused.num_decodes == rebuilt.num_decodes == 1
+    assert original.decode.block_table.data_ptr() == first.block_table_tensor[0:1].data_ptr()
+    assert original.prefill.block_table.data_ptr() == first.block_table_tensor[2:3].data_ptr()
+    assert reused.decode.block_table.data_ptr() == second.block_table_tensor[0:1].data_ptr()
+    assert reused.prefill.block_table.data_ptr() == second.block_table_tensor[2:3].data_ptr()
+    assert reused.slot_mapping is second.slot_mapping
+    assert reused.prefill.context_lens is original.prefill.context_lens
+    assert rebuilt.prefill.context_lens.data_ptr() != reused.prefill.context_lens.data_ptr()
+    assert torch.equal(rebuilt.prefill.context_lens, reused.prefill.context_lens)
 
 
 def test_indexer_metadata_builder_trims_graph_padded_spec_decode(monkeypatch: pytest.MonkeyPatch) -> None:
